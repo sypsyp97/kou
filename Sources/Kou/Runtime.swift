@@ -344,7 +344,15 @@ final class ManagedTask {
             readers.enter()
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 defer { readers.leave() }
-                while let data = try? pipe.fileHandleForReading.read(upToCount: 4096), !data.isEmpty {
+                // read(2) returns when any bytes arrive. FileHandle.read(upToCount:) waits for
+                // the full count or end of file, which holds back the 30 Hz level lines.
+                let descriptor = pipe.fileHandleForReading.fileDescriptor
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let count = Darwin.read(descriptor, &buffer, buffer.count)
+                    if count < 0, errno == EINTR { continue }
+                    guard count > 0 else { break }
+                    let data = Data(buffer[0..<count])
                     lock.lock()
                     if isOutput { stdout.append(data); if stdout.count > 1048576 { stdout.removeFirst(stdout.count - 1048576) } }
                     else { stderr.append(data); if stderr.count > 65536 { stderr.removeFirst(stderr.count - 65536) } }
