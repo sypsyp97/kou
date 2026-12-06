@@ -1,6 +1,6 @@
 import Foundation
 
-public struct HotkeyGate {
+public struct HotkeyGate: Sendable {
     public private(set) var chordDown = false
     private var lastTrigger = -Double.infinity
 

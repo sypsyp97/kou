@@ -1,17 +1,22 @@
 import AppKit
+import ApplicationServices
 import SwiftUI
 
 @MainActor final class IslandModel: ObservableObject {
-    enum Mode { case recording, transcribing, message, done }
+    enum Mode { case idle, recording, transcribing, message, done }
     @Published var progress: CGFloat = 0
     @Published var contentVisible = false
+    /// Controls TimelineView scheduling so hidden panels burn 0% CPU.
+    /// Defaults to true so offscreen demo renderers animate without toggling it.
+    @Published var isVisible = true
     @Published var mode: Mode = .message
     @Published var text = ""
     @Published var levels = Array(repeating: CGFloat(0), count: 26)
     @Published var elapsed = "0.0s"
+    @Published var nearLimit = false
     var doneStart = Date()
-    var notchWidth: CGFloat = 160
-    var notchHeight: CGFloat = 28
+    @Published var notchWidth: CGFloat = 160
+    @Published var notchHeight: CGFloat = 28
 }
 
 struct NotchShape: Shape {
@@ -43,6 +48,7 @@ struct NotchShape: Shape {
 }
 
 private let accent = Color(red: 211 / 255, green: 198 / 255, blue: 170 / 255)
+private let warningAccent = Color(red: 245 / 255, green: 166 / 255, blue: 92 / 255)
 
 private func clamp01(_ value: Double) -> Double { min(1, max(0, value)) }
 
@@ -56,8 +62,10 @@ private func spring(_ t: Double, response: Double, damping: Double) -> Double {
 
 /// The thin arc that rotates while Kou transcribes.
 private struct SpinRing: View {
+    let active: Bool
+
     var body: some View {
-        TimelineView(.animation) { context in
+        TimelineView(.animation(paused: !active)) { context in
             let degrees = (context.date.timeIntervalSinceReferenceDate * 300).truncatingRemainder(dividingBy: 360)
             ZStack {
                 Circle().stroke(accent.opacity(0.28), lineWidth: 2)
@@ -74,10 +82,11 @@ private struct SpinRing: View {
 /// ripples outward and fades, and the check mark springs in.
 private struct DoneIcon: View {
     let start: Date
+    let active: Bool
 
     var body: some View {
-        TimelineView(.animation) { context in
-            let t = context.date.timeIntervalSince(start)
+        TimelineView(.animation(paused: !active)) { context in
+            let t = max(0, context.date.timeIntervalSince(start))
             let close = 0.26
             ZStack {
                 if t < close {
@@ -167,9 +176,10 @@ struct IslandView: View {
     @ObservedObject var model: IslandModel
 
     /// Transcribing and done share one row, so the arc closes in place.
-    private enum Group { case recording, progress, message }
+    private enum Group { case idle, recording, progress, message }
     private var group: Group {
         switch model.mode {
+        case .idle: return .idle
         case .recording: return .recording
         case .transcribing, .done: return .progress
         case .message: return .message
@@ -182,15 +192,23 @@ struct IslandView: View {
                        closedHeight: model.notchHeight).fill(.black)
             ZStack {
                 switch group {
+                case .idle:
+                    EmptyView()
                 case .recording:
                     HStack(spacing: 12) {
                         Waveform(levels: model.levels)
-                        Text(model.elapsed).monospacedDigit()
+                        Text(model.elapsed)
+                            .monospacedDigit()
+                            .foregroundStyle(model.nearLimit ? warningAccent : accent)
                     }
                     .transition(.materialize)
                 case .progress:
                     HStack(spacing: 8) {
-                        if model.mode == .done { DoneIcon(start: model.doneStart) } else { SpinRing() }
+                        if model.mode == .done {
+                            DoneIcon(start: model.doneStart, active: model.isVisible)
+                        } else {
+                            SpinRing(active: model.isVisible)
+                        }
                         MorphLabel(text: model.mode == .done ? model.text : L("转写中", "Transcribing"),
                                    insertionDelay: model.mode == .done ? 0.12 : 0)
                     }
@@ -226,25 +244,92 @@ final class IslandPanel: NSPanel {
 
 @MainActor final class IslandController {
     let model = IslandModel()
+    var onDoneCue: (() -> Void)?
     private var panel: IslandPanel?
+    private var currentScreenFrame: NSRect = .zero
     private var tick: Timer?
     private var dismiss: DispatchWorkItem?
     private var reveal: DispatchWorkItem?
     private var sequence = 0
 
-    private func build() {
-        guard panel == nil, let screen = NSScreen.screens.first else { return }
+    init() {
+        model.isVisible = false
+        model.mode = .idle
+    }
+
+    /// Resolves the display where the user is currently working:
+    /// focused window's screen (via Accessibility) -> mouse pointer screen -> main -> first.
+    private static func activeScreen() -> NSScreen? {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return nil }
+        if screens.count == 1 { return screens[0] }
+
+        if let point = focusedWindowCenter(primaryHeight: screens[0].frame.maxY),
+           let screen = screens.first(where: { $0.frame.contains(point) }) {
+            return screen
+        }
+        let mouse = NSEvent.mouseLocation
+        if let screen = screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) {
+            return screen
+        }
+        return NSScreen.main ?? screens[0]
+    }
+
+    /// Returns the center of the frontmost app's focused window in Cocoa global screen coordinates.
+    private static func focusedWindowCenter(primaryHeight: CGFloat) -> NSPoint? {
+        guard AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        let appElement = AXUIElementCreateApplication(pid)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+              let windowRef = focusedRef else { return nil }
+        let windowElement = windowRef as! AXUIElement
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(windowElement, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(windowElement, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef, let sizeVal = sizeRef else { return nil }
+        var cgPos = CGPoint.zero
+        var cgSize = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &cgPos),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &cgSize),
+              cgSize.width > 0, cgSize.height > 0 else { return nil }
+        let centerX = cgPos.x + cgSize.width / 2
+        let centerY = primaryHeight - (cgPos.y + cgSize.height / 2)
+        return NSPoint(x: centerX, y: centerY)
+    }
+
+    private func geometry(for screen: NSScreen) -> (notchWidth: CGFloat, notchHeight: CGFloat, rect: NSRect) {
+        let notchWidth: CGFloat
+        let notchHeight: CGFloat
         if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
            screen.safeAreaInsets.top > 0 {
-            model.notchWidth = max(1, right.minX - left.maxX - 6)
-            model.notchHeight = screen.safeAreaInsets.top
+            notchWidth = max(1, right.minX - left.maxX - 6)
+            notchHeight = screen.safeAreaInsets.top
         } else {
-            model.notchWidth = 160
-            model.notchHeight = max(24, screen.frame.maxY - screen.visibleFrame.maxY)
+            notchWidth = 160
+            notchHeight = max(24, screen.frame.maxY - screen.visibleFrame.maxY)
         }
-        let height = model.notchHeight + 54
+        let height = notchHeight + 54
         let rect = NSRect(x: screen.frame.midX - 172, y: screen.frame.maxY - height, width: 344, height: height)
-        let window = IslandPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        return (notchWidth, notchHeight, rect)
+    }
+
+    private func ensurePanelOnActiveScreen() {
+        guard let screen = Self.activeScreen() else { return }
+        let geom = geometry(for: screen)
+        if let existing = panel {
+            if currentScreenFrame != screen.frame {
+                currentScreenFrame = screen.frame
+                model.notchWidth = geom.notchWidth
+                model.notchHeight = geom.notchHeight
+                existing.setFrame(geom.rect, display: true)
+            }
+            return
+        }
+        currentScreenFrame = screen.frame
+        model.notchWidth = geom.notchWidth
+        model.notchHeight = geom.notchHeight
+        let window = IslandPanel(contentRect: geom.rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -262,7 +347,8 @@ final class IslandPanel: NSPanel {
     func show(_ mode: IslandModel.Mode, text: String = "") {
         sequence += 1
         dismiss?.cancel(); reveal?.cancel()
-        build()
+        ensurePanelOnActiveScreen()
+        model.isVisible = true
         // Cross-fade between states; the completion animation continues the arc in place.
         if !model.contentVisible { model.mode = mode; model.text = text }
         else { withAnimation(.easeOut(duration: 0.22)) { model.mode = mode; model.text = text } }
@@ -276,36 +362,60 @@ final class IslandPanel: NSPanel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 
-    func recording(level: URL) {
+    private static func formatElapsed(_ seconds: Double) -> String {
+        let clamped = max(0, seconds)
+        if clamped < 60 { return String(format: "%.1fs", clamped) }
+        let whole = Int(clamped)
+        return String(format: "%d:%02d", whole / 60, whole % 60)
+    }
+
+    func recording() {
         tick?.invalidate()
         model.levels = Array(repeating: 0, count: 26)
+        model.elapsed = Self.formatElapsed(0)
+        model.nearLimit = false
         let start = ProcessInfo.processInfo.systemUptime
         show(.recording)
-        tick = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        // Elapsed text updates at 10 Hz; audio levels stream directly via pushLevel(_:) with zero disk I/O.
+        tick = Timer.scheduledTimer(withTimeInterval: 0.10, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
-                let value = (try? String(contentsOf: level, encoding: .utf8)).flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
-                // Smooth toward the new reading so the bars follow syllables without jitter.
-                let previous = self.model.levels.last ?? 0
-                let current = CGFloat(value.isFinite ? min(1, max(0, value)) : 0)
-                self.model.levels.removeFirst()
-                self.model.levels.append(previous + (current - previous) * 0.65)
-                self.model.elapsed = String(format: "%.1fs", ProcessInfo.processInfo.systemUptime - start)
+                guard let self, self.model.mode == .recording else { return }
+                let dt = ProcessInfo.processInfo.systemUptime - start
+                let nextText = Self.formatElapsed(dt)
+                if self.model.elapsed != nextText { self.model.elapsed = nextText }
+                let warn = dt >= 105.0
+                if self.model.nearLimit != warn { self.model.nearLimit = warn }
             }
         }
     }
 
-    func transcribing() { tick?.invalidate(); tick = nil; show(.transcribing) }
+    func pushLevel(_ raw: Double) {
+        guard model.mode == .recording else { return }
+        let previous = model.levels.last ?? 0
+        let current = CGFloat(raw.isFinite ? min(1, max(0, raw)) : 0)
+        model.levels.removeFirst()
+        model.levels.append(previous + (current - previous) * 0.65)
+    }
+
+    func transcribing() {
+        tick?.invalidate(); tick = nil
+        model.nearLimit = false
+        show(.transcribing)
+    }
 
     func message(_ text: String, duration: TimeInterval = 2.0) {
         tick?.invalidate(); tick = nil
-        if text.hasPrefix("✓"), panel?.isVisible == true, model.progress == 1, model.contentVisible {
-            model.doneStart = Date()
-            show(.done, text: text.dropFirst().trimmingCharacters(in: .whitespaces))
-            let work = DispatchWorkItem { [weak self] in self?.hide() }
-            dismiss = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.92, execute: work)
-            return
+        model.nearLimit = false
+        if text.hasPrefix("✓") {
+            onDoneCue?()
+            if panel?.isVisible == true, model.progress == 1, model.contentVisible {
+                model.doneStart = Date()
+                show(.done, text: text.dropFirst().trimmingCharacters(in: .whitespaces))
+                let work = DispatchWorkItem { [weak self] in self?.hide() }
+                dismiss = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.92, execute: work)
+                return
+            }
         }
         show(.message, text: text)
         let work = DispatchWorkItem { [weak self] in self?.hide() }
@@ -319,13 +429,19 @@ final class IslandPanel: NSPanel {
         tick?.invalidate(); tick = nil
         dismiss?.cancel(); reveal?.cancel()
         if immediately {
-            model.contentVisible = false; model.progress = 0; panel?.orderOut(nil)
+            model.contentVisible = false
+            model.progress = 0
+            model.isVisible = false
+            model.mode = .idle
+            panel?.orderOut(nil)
             return
         }
         withAnimation(.easeOut(duration: 0.12)) { model.contentVisible = false }
         withAnimation(.spring(response: 0.38, dampingFraction: 1)) { model.progress = 0 }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.sequence == token else { return }
+            self.model.isVisible = false
+            self.model.mode = .idle
             self.panel?.orderOut(nil)
         }
         dismiss = work
@@ -335,7 +451,10 @@ final class IslandPanel: NSPanel {
     func rebuild() {
         let visible = panel?.isVisible == true
         panel?.orderOut(nil); panel?.close(); panel = nil
-        build()
-        if visible { panel?.orderFrontRegardless() }
+        currentScreenFrame = .zero
+        if visible {
+            ensurePanelOnActiveScreen()
+            panel?.orderFrontRegardless()
+        }
     }
 }

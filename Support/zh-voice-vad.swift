@@ -1,4 +1,6 @@
+import AudioToolbox
 import AVFoundation
+import CoreAudio
 import CoreML
 import Foundation
 
@@ -42,7 +44,7 @@ private enum VADError: LocalizedError {
         switch self {
         case .usage:
             return """
-                usage: zh-voice-audio record <out.wav> [--level PATH] [--max-seconds N] \
+                usage: zh-voice-audio record <out.wav> [--level PATH|-] [--device UID] [--max-seconds N] \
                 [--auto-stop-silence SECONDS] [--voice-processing]
                        zh-voice-audio arm <out.wav> [同上参数]   # 预备待命，SIGUSR1 才开始采集
                        zh-voice-audio [analyze] [--json] [--trim] <16k-mono-pcm16.wav> <silero_vad.mlmodelc>
@@ -488,9 +490,54 @@ private func ensureMicrophonePermission() throws {
     }
 }
 
+private func findInputDeviceID(forUID targetUID: String) -> AudioDeviceID? {
+    var propertySize: UInt32 = 0
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &propertySize) == noErr,
+          propertySize > 0 else { return nil }
+    let count = Int(propertySize) / MemoryLayout<AudioDeviceID>.size
+    var devices = [AudioDeviceID](repeating: 0, count: count)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &propertySize, &devices) == noErr else {
+        return nil
+    }
+    for device in devices {
+        var uidAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var uid: Unmanaged<CFString>?
+        var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &uidAddress, 0, nil, &uidSize, &uid) == noErr,
+              let resolved = uid?.takeRetainedValue() as String?,
+              resolved == targetUID else { continue }
+        var streamAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var streamSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &streamAddress, 0, nil, &streamSize) == noErr,
+              streamSize > 0 else { continue }
+        let bufferListRaw = UnsafeMutableRawPointer.allocate(byteCount: Int(streamSize), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { bufferListRaw.deallocate() }
+        guard AudioObjectGetPropertyData(device, &streamAddress, 0, nil, &streamSize, bufferListRaw) == noErr else { continue }
+        let bufferList = UnsafeMutableAudioBufferListPointer(bufferListRaw.assumingMemoryBound(to: AudioBufferList.self))
+        let inputChannels = bufferList.reduce(0) { $0 + Int($1.mNumberChannels) }
+        if inputChannels > 0 { return device }
+    }
+    return nil
+}
+
 private final class AudioRecorder {
     private let engine = AVAudioEngine()
     private let levelURL: URL?
+    private let levelStdout: Bool
+    private let deviceUID: String?
     private let lock = NSLock()
     private var captured = [Float]()
     private var latestLevel: Float = 0
@@ -503,8 +550,10 @@ private final class AudioRecorder {
     private(set) var voiceProcessingActive = false
     private(set) var degraded = [String]()
 
-    init(levelURL: URL?) {
+    init(levelURL: URL?, levelStdout: Bool = false, deviceUID: String? = nil) {
         self.levelURL = levelURL
+        self.levelStdout = levelStdout
+        self.deviceUID = deviceUID
     }
 
     /// Configure the engine but do NOT start capture. This half (inputNode +
@@ -514,6 +563,21 @@ private final class AudioRecorder {
     /// use the microphone.
     func configure(requestVoiceProcessing: Bool) throws {
         let input = engine.inputNode
+        if let deviceUID, !deviceUID.isEmpty {
+            if var deviceID = findInputDeviceID(forUID: deviceUID), let unit = input.audioUnit {
+                let status = AudioUnitSetProperty(
+                    unit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &deviceID,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+                if status != noErr { degraded.append("device_fallback") }
+            } else {
+                degraded.append("device_fallback")
+            }
+        }
         if requestVoiceProcessing {
             // Echo cancellation, AGC, beamforming. OFF by default: in a silent room
             // the AGC raises the noise floor by 46 dB (3 s in the same room:
@@ -608,10 +672,10 @@ private final class AudioRecorder {
     }
 
     private func startLevelTimer() {
-        guard levelURL != nil else { return }
+        guard levelURL != nil || levelStdout else { return }
         let timer = DispatchSource.makeTimerSource(
             queue: DispatchQueue(label: "local.zh-voice.audio-level"))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(50))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(levelStdout ? 33 : 50))
         timer.setEventHandler { [weak self] in self?.flushLevel() }
         levelTimer = timer
         timer.resume()
@@ -620,13 +684,22 @@ private final class AudioRecorder {
     private func stopLevelTimer() {
         levelTimer?.cancel()
         levelTimer = nil
+        if levelStdout {
+            fputs("L 0\n", stdout)
+            fflush(stdout)
+        }
         if let levelURL { try? writePrivate(Data("0\n".utf8), to: levelURL) }
     }
 
     private func flushLevel() {
-        guard let levelURL else { return }
         lock.lock(); let level = latestLevel; lock.unlock()
-        try? writePrivate(Data(String(format: "%.5f\n", level).utf8), to: levelURL)
+        if levelStdout {
+            fputs(String(format: "L %.5f\n", level), stdout)
+            fflush(stdout)
+        }
+        if let levelURL {
+            try? writePrivate(Data(String(format: "%.5f\n", level).utf8), to: levelURL)
+        }
     }
 
     func stop() -> [Float] {
@@ -699,6 +772,8 @@ private func recordCommand(_ rawArguments: [String], armed: Bool = false) throws
     var arguments = rawArguments
     var outputPath: String?
     var levelPath: String?
+    var levelStdout = false
+    var deviceUID: String?
     var maximumSeconds = 120.0
     var autoStopSilence: Double?
     var voiceProcessing = false   // see AudioRecorder.configure: AGC raises the noise floor by 46 dB, so it is off by default
@@ -710,7 +785,11 @@ private func recordCommand(_ rawArguments: [String], armed: Bool = false) throws
     while !arguments.isEmpty {
         let argument = arguments.removeFirst()
         switch argument {
-        case "--level": levelPath = try next(argument)
+        case "--level":
+            let target = try next(argument)
+            if target == "-" { levelStdout = true } else { levelPath = target }
+        case "--device":
+            deviceUID = try next(argument)
         case "--max-seconds":
             guard let v = Double(try next(argument)), v > 0 else {
                 throw VADError.invalidSetting("--max-seconds 要正数")
@@ -735,7 +814,7 @@ private func recordCommand(_ rawArguments: [String], armed: Bool = false) throws
     try ensureMicrophonePermission()
     try? FileManager.default.removeItem(at: outputURL)
 
-    let recorder = AudioRecorder(levelURL: levelURL)
+    let recorder = AudioRecorder(levelURL: levelURL, levelStdout: levelStdout, deviceUID: deviceUID)
     let stop = DispatchSemaphore(value: 0)
     let signalQueue = DispatchQueue(label: "local.zh-voice.audio-signals")
     // Ignore the default disposition and handle the signals with DispatchSource.

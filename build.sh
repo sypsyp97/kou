@@ -47,7 +47,7 @@ cp "$ROOT/Resources/requirements.txt" "$ROOT/Resources/models.json" "$ROOT/Resou
 cp "$ROOT/Runtime/zh-voice" "$ROOT/Runtime/zh-voice-daemon" "$RES/"
 xcrun swift "$ROOT/Support/icon.swift" "$STAGE/Kou.iconset"
 xcrun iconutil -c icns "$STAGE/Kou.iconset" -o "$RES/Kou.icns"
-xcrun swiftc -O -target arm64-apple-macos14 -framework AVFoundation -framework CoreML \
+xcrun swiftc -O -target arm64-apple-macos14 -framework AVFoundation -framework CoreML -framework CoreAudio -framework AudioToolbox \
   "$ROOT/Support/zh-voice-vad.swift" -o "$RES/zh-voice-audio"
 xcrun clang -O2 -Wall -Wextra -Werror -target arm64-apple-macos14 \
   "$ROOT/Support/kou-run.c" -o "$RES/kou-run"

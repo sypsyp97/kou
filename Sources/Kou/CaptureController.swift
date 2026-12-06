@@ -5,19 +5,18 @@ import KouCore
 private final class RecorderSlot {
     let task = ManagedTask()
     let wav: URL
-    let level: URL
     var sessionID: UUID?
     var armed = false
-    var stream = ""
+    var parser = AudioStreamParser()
+    var startedUptime: TimeInterval = 0
 
     init(paths: KouPaths) {
         let name = UUID().uuidString
         wav = paths.recordings.appendingPathComponent(name + ".wav")
-        level = paths.recordings.appendingPathComponent(name + ".level")
     }
 
     func cleanup() {
-        for url in [wav, wav.appendingPathExtension("vadtmp"), level] {
+        for url in [wav, wav.appendingPathExtension("vadtmp")] {
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -27,8 +26,28 @@ private final class RecorderSlot {
     @Published var enabled = false { didSet { onEnabledChanged?(enabled) } }
     var onEnabledChanged: ((Bool) -> Void)?
     var onRecordingStarted: (() -> Void)?
-    @Published var activity = L("听写已关闭", "Dictation is off")
+    var onSessionStateChanged: ((_ isRecording: Bool, _ canCancel: Bool) -> Void)?
+    @Published private(set) var isRecording = false
+    @Published private(set) var isBusy = false
+    @Published var activity = L("听写已关闭", "Dictation is off") {
+        didSet {
+            // Reflect paste failures in the most recent history entry without altering the clipboard handoff seam.
+            if let id = pendingPasteRecordID {
+                pendingPasteRecordID = nil
+                history.markPasted(id: id, pasted: activity.hasPrefix("✓"))
+            }
+        }
+    }
     @Published var lastTranscript = ""
+    @Published private(set) var history = DictationHistory(capacity: 30)
+    @Published var inputDeviceUID: String {
+        didSet {
+            guard inputDeviceUID != oldValue else { return }
+            UserDefaults.standard.set(inputDeviceUID, forKey: "inputDeviceUID")
+            let slot = armed; armed = nil; slot?.task.cancel()
+            armRecorder()
+        }
+    }
     @Published var prearm: Bool {
         didSet {
             UserDefaults.standard.set(prearm, forKey: "prearm")
@@ -42,7 +61,9 @@ private final class RecorderSlot {
     /// Mirrors `live` in `tla/Capture.tla`. Only `sleeping` returns to `running`; `quitting` is terminal.
     private enum Lifecycle { case running, sleeping, quitting }
 
-    private var session = CaptureSession()
+    private var session = CaptureSession() {
+        didSet { publishSessionState() }
+    }
     /// The recorder of the current session while `session.phase` is recording or finishing.
     private var recorder: RecorderSlot?
     private var armed: RecorderSlot?
@@ -53,10 +74,31 @@ private final class RecorderSlot {
     private var suspended: Bool { lifecycle != .running }
     private var targetApplication: NSRunningApplication?
     private var pasteGeneration = UUID()
+    private var pendingPasteRecordID: UUID?
+    private var lastRecordingDuration: Double = 0
 
     init(runtime: RuntimeManager, island: IslandController) {
         self.runtime = runtime; self.island = island
-        prearm = UserDefaults.standard.bool(forKey: "prearm")
+        prearm = UserDefaults.standard.object(forKey: "prearm") == nil
+            ? true
+            : UserDefaults.standard.bool(forKey: "prearm")
+        inputDeviceUID = UserDefaults.standard.string(forKey: "inputDeviceUID") ?? ""
+    }
+
+    private func publishSessionState() {
+        let rec: Bool
+        let busy: Bool
+        switch session.phase {
+        case .idle:
+            rec = false; busy = false
+        case .recording:
+            rec = true; busy = true
+        case .finishing, .transcribing:
+            rec = false; busy = true
+        }
+        if isRecording != rec { isRecording = rec }
+        if isBusy != busy { isBusy = busy }
+        onSessionStateChanged?(rec, busy)
     }
 
     func setEnabled(_ value: Bool) {
@@ -66,7 +108,7 @@ private final class RecorderSlot {
                 activity = L("需要麦克风和辅助功能权限", "Microphone and Accessibility access required"); return
             }
             guard runtime.ready else { activity = L("模型尚未就绪", "Model is not ready"); return }
-            enabled = true; activity = L("按 fn+control 开始听写", "Press fn+control to dictate")
+            enabled = true; activity = L("按下快捷键开始听写", "Press your shortcut to dictate")
             UserDefaults.standard.set(true, forKey: "enabled")
             armRecorder()
         } else {
@@ -83,33 +125,77 @@ private final class RecorderSlot {
         else { startRecording() }
     }
 
+    func releaseStop() {
+        guard enabled, !suspended else { return }
+        if case .recording = session.phase { stopRecording() }
+    }
+
+    /// Cancels an active recording or transcription (e.g. via Esc) without touching the clipboard.
+    func cancelActive() {
+        guard enabled, !suspended, session.phase != .idle else { return }
+        session.cancel()
+        pasteGeneration = UUID()
+        paster.cancel()
+        pendingPasteRecordID = nil
+        let old = recorder; recorder = nil; old?.task.cancel()
+        transcription?.cancel(); transcription = nil
+        SoundCuePlayer.shared.play(.cancel)
+        activity = L("已取消", "Canceled")
+        island.message(activity, duration: 0.75)
+        armRecorder()
+    }
+
+    func removeHistoryItem(id: UUID) {
+        history.remove(id: id)
+    }
+
+    func clearHistory() {
+        history.clear()
+        lastTranscript = ""
+    }
+
+    private func recordTranscript(_ text: String) {
+        let record = history.append(DictationRecord(
+            text: text,
+            timestamp: Date(),
+            durationSeconds: lastRecordingDuration,
+            pasted: true
+        ))
+        pendingPasteRecordID = record.id
+    }
+
     private func startRecording() {
         guard runtime.ready, let config = runtime.config else { island.message(L("本地模型未就绪", "Model is not ready")); return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             activity = L("麦克风权限已关闭", "Microphone access is off"); island.message(activity); return
         }
         // Invalidate callbacks before cancelling processes or touching their files.
-        pasteGeneration = UUID(); paster.cancel()
+        pasteGeneration = UUID(); paster.cancel(); pendingPasteRecordID = nil
         transcription?.cancel(); transcription = nil
         let old = recorder; recorder = nil; old?.task.cancel()
         do { try runtime.paths.ensureDirectories() } catch { runtime.paths.recordLog("Recording folder unavailable: \(error.localizedDescription)") }
         let id = session.begin()
+        let now = ProcessInfo.processInfo.systemUptime
         let slot: RecorderSlot
         if let prepared = armed, prepared.armed, prepared.task.isRunning {
             slot = prepared; armed = nil
             slot.sessionID = id
+            slot.startedUptime = now
             recorder = slot
             slot.task.beginCapture()
         } else {
             let pending = armed; armed = nil; pending?.task.cancel()
             slot = RecorderSlot(paths: runtime.paths)
-            slot.sessionID = id; recorder = slot
+            slot.sessionID = id
+            slot.startedUptime = now
+            recorder = slot
             launchRecorder(slot, mode: "record", config: config)
         }
         guard recorder === slot else { return }
+        SoundCuePlayer.shared.play(.start)
         onRecordingStarted?()
-        island.recording(level: slot.level)
-        activity = L("正在听写 · 再按 fn+control 结束", "Listening · Press fn+control to stop")
+        island.recording()
+        activity = L("正在听写 · 按 Esc 取消", "Listening · Press Esc to cancel")
         runtime.paths.recordLog("Recording started")
         DispatchQueue.main.asyncAfter(deadline: .now() + 125) { [weak self, weak slot] in
             guard let self, let slot, self.session.phase == .recording(id) else { return }
@@ -121,6 +207,7 @@ private final class RecorderSlot {
 
     private func stopRecording() {
         guard let slot = recorder, let id = session.stop() else { return }
+        lastRecordingDuration = max(0, ProcessInfo.processInfo.systemUptime - slot.startedUptime)
         targetApplication = NSWorkspace.shared.frontmostApplication
         island.transcribing(); activity = L("正在结束录音…", "Finishing recording…")
         slot.task.cancel()
@@ -133,14 +220,25 @@ private final class RecorderSlot {
     }
 
     private func launchRecorder(_ slot: RecorderSlot, mode: String, config: RuntimeConfig) {
+        var args = [mode, slot.wav.path, "--level", "-", "--max-seconds", "120"]
+        if !inputDeviceUID.isEmpty {
+            args.append(contentsOf: ["--device", inputDeviceUID])
+        }
         do {
             try slot.task.start(paths: runtime.paths, executable: runtime.paths.resource("zh-voice-audio"),
-                                arguments: [mode, slot.wav.path, "--level", slot.level.path, "--max-seconds", "120"],
+                                arguments: args,
                                 environment: runtime.paths.environment(config),
                                 stream: { [weak self, weak slot] text in
-                guard let self, let slot, self.armed === slot else { return }
-                slot.stream = String((slot.stream + text).suffix(100))
-                if slot.stream.contains("ARMED") { slot.armed = true; self.armFailures = 0 }
+                guard let self, let slot else { return }
+                let events = slot.parser.push(text)
+                for event in events {
+                    switch event {
+                    case .armed:
+                        if self.armed === slot { slot.armed = true; self.armFailures = 0 }
+                    case .level(let level):
+                        if self.recorder === slot { self.island.pushLevel(level) }
+                    }
+                }
             }) { [weak self, slot] result in
                 guard let self else { slot.cleanup(); return }
                 if self.armed === slot {
@@ -151,7 +249,10 @@ private final class RecorderSlot {
                 guard self.recorder === slot, let id = slot.sessionID else { slot.cleanup(); return }
                 self.recorder = nil
                 // The recorder exited before stopRecording recorded the target app.
-                if self.session.phase == .recording(id) { self.targetApplication = NSWorkspace.shared.frontmostApplication }
+                if self.session.phase == .recording(id) {
+                    self.lastRecordingDuration = max(0, ProcessInfo.processInfo.systemUptime - slot.startedUptime)
+                    self.targetApplication = NSWorkspace.shared.frontmostApplication
+                }
                 let bytes = ((try? FileManager.default.attributesOfItem(atPath: slot.wav.path)[.size]) as? Int) ?? 0
                 let decision = self.session.recorderFinished(id: id, succeeded: result.code == 0, byteCount: bytes)
                 switch decision {
@@ -201,6 +302,7 @@ private final class RecorderSlot {
                     self.runtime.paths.recordLog("Transcription ended: code=\(result.code), empty=\(text.isEmpty)")
                     return
                 }
+                self.recordTranscript(text)
                 self.lastTranscript = text
                 self.paster.paste(text, targetPID: target?.processIdentifier ?? 0, valid: { [weak self] in
                     target?.isTerminated == false && self?.pasteGeneration == pasteToken
@@ -262,13 +364,13 @@ private final class RecorderSlot {
     func wake() {
         guard lifecycle == .sleeping else { return }
         lifecycle = .running
-        if enabled { activity = L("按 fn+control 开始听写", "Press fn+control to dictate"); armRecorder() }
+        if enabled { activity = L("按下快捷键开始听写", "Press your shortcut to dictate"); armRecorder() }
     }
 
     func shutdown() { lifecycle = .quitting; enabled = false; cancelAll() }
 
     func cancelAll() {
-        session.cancel(); pasteGeneration = UUID(); paster.cancel()
+        session.cancel(); pasteGeneration = UUID(); paster.cancel(); pendingPasteRecordID = nil
         armRetry?.cancel(); armRetry = nil
         let slots = [recorder, armed]
         recorder = nil; armed = nil
