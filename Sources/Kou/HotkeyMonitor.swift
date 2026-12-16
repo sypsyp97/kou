@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import KouCore
 
@@ -90,181 +91,385 @@ struct ShortcutPreferences: Equatable {
     }
 }
 
-final class HotkeyMonitor {
-    private let lock = NSLock()
-    private var loop: CFRunLoop?
-    private var tap: CFMachPort?
-    private var thread: Thread?
-    private var stopped = false
+@MainActor final class HotkeyMonitor {
+    private static let hotKeySignature: OSType = 0x4B4F5548 // 'KOUH'
+
+    private struct RegisteredHotKey {
+        let spec: HotKeySlotSpec
+        let ref: EventHotKeyRef
+    }
+
+    private var started = false
     private var active = false
     private var isRecording = false
     private var canCancel = false
     private var suspendedForRecorder = false
     private var engine = ShortcutEngine()
 
+    private var carbonHandler: EventHandlerRef?
+    private var hotKeys: [HotKeySlotID: RegisteredHotKey] = [:]
+    private var pressedHotKeys: [HotKeySlotID: HotKeySlotSpec] = [:]
+    private var globalFlagsMonitor: Any?
+    private var localFlagsMonitor: Any?
+    private var reconcileTimer: Timer?
+    private var soloDownStartTime: Double?
+    private var lastPublishedAvailability: Bool?
+    private var lastPublishedWarning: String?
+
     var onTrigger: (() -> Void)?
     var onReleaseStop: (() -> Void)?
     var onCancel: (() -> Void)?
     var onAvailability: ((Bool) -> Void)?
+    var onRegistrationWarning: ((String?) -> Void)?
 
     func start() {
-        guard thread == nil else { return }
-        let worker = Thread { [self] in run() }
-        worker.name = "Kou hotkey monitor"
-        worker.qualityOfService = .userInteractive
-        thread = worker
-        worker.start()
+        guard !started else { return }
+        started = true
+        installCarbonHandler()
+        globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleFlagsChanged(event) }
+        }
+        localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleFlagsChanged(event) }
+            return event
+        }
+        syncHotKeys()
+        publishStatus()
     }
 
     func stop() {
-        lock.lock()
-        stopped = true
-        let activeLoop = loop
-        lock.unlock()
-        if let activeLoop { CFRunLoopStop(activeLoop) }
+        guard started else { return }
+        started = false
+        stopReconcileTimer()
+        unregisterAllHotKeys()
+        if let handler = carbonHandler {
+            RemoveEventHandler(handler)
+            carbonHandler = nil
+        }
+        if let monitor = globalFlagsMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalFlagsMonitor = nil
+        }
+        if let monitor = localFlagsMonitor {
+            NSEvent.removeMonitor(monitor)
+            localFlagsMonitor = nil
+        }
+        resetHeldState()
+        lastPublishedAvailability = nil
+        lastPublishedWarning = nil
     }
 
     func setActive(_ value: Bool) {
-        lock.lock()
+        guard active != value else { return }
         active = value
-        if !value { engine.resetHeldState() }
-        lock.unlock()
+        if !value { resetHeldState() }
+        syncHotKeys()
+        publishStatus()
     }
 
     func setSessionState(isRecording: Bool, canCancel: Bool) {
-        lock.lock()
+        let cancelChanged = self.canCancel != canCancel
         self.isRecording = isRecording
         self.canCancel = canCancel
-        lock.unlock()
+        if cancelChanged {
+            syncHotKeys()
+            publishStatus()
+        }
     }
 
     func configure(_ prefs: ShortcutPreferences) {
-        lock.lock()
         engine.primary = prefs.primary
         engine.secondaryOptionSpace = prefs.secondaryOptionSpace
         engine.mode = prefs.triggerMode
-        engine.resetHeldState()
-        lock.unlock()
+        resetHeldState()
+        syncHotKeys()
+        publishStatus()
     }
 
     func setSuspendedForRecorder(_ suspended: Bool) {
-        lock.lock()
+        guard suspendedForRecorder != suspended else { return }
         suspendedForRecorder = suspended
-        if suspended { engine.resetHeldState() }
-        lock.unlock()
+        if suspended { resetHeldState() }
+        syncHotKeys()
+        publishStatus()
     }
 
-    private func run() {
-        let current = CFRunLoopGetCurrent()!
-        lock.lock()
-        if stopped { lock.unlock(); return }
-        loop = current
-        lock.unlock()
-        let mask = (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
-            | (CGEventMask(1) << CGEventType.keyDown.rawValue)
-            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+    private func installCarbonHandler() {
+        guard carbonHandler == nil else { return }
+        var eventTypes = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
+        ]
         let context = Unmanaged.passUnretained(self).toOpaque()
-        func createTap() -> CFMachPort? {
-            CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-                              options: .defaultTap, eventsOfInterest: mask,
-                              callback: { _, type, event, context in
-                guard let context else { return Unmanaged.passUnretained(event) }
-                let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(context).takeUnretainedValue()
-                if monitor.receive(type: type, event: event) { return nil }
-                return Unmanaged.passUnretained(event)
-            }, userInfo: context)
-        }
-        var source: CFRunLoopSource?
-        func rebuild() {
-            if let old = tap { CFMachPortInvalidate(old) }
-            if let source { CFRunLoopRemoveSource(current, source, .commonModes) }
-            tap = createTap()
-            source = tap.flatMap { CFMachPortCreateRunLoopSource(kCFAllocatorDefault, $0, 0) }
-            if let source { CFRunLoopAddSource(current, source, .commonModes) }
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            forgetHeldKeys()
-            publishAvailability(tap != nil)
-        }
-        rebuild()
-        // Check tap liveness every 5s when idle; disabled taps also notify immediately via callback.
-        let timer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault,
-                                                    CFAbsoluteTimeGetCurrent() + 5, 5, 0, 0) { [self] _ in
-            if let tap, CGEvent.tapIsEnabled(tap: tap) {
-                let needsSync: Bool
-                lock.lock(); needsSync = engine.hasHeldState; lock.unlock()
-                if needsSync {
-                    let liveFlags = Self.convertFlags(CGEventSource.flagsState(.combinedSessionState))
-                    lock.lock(); engine.syncModifierState(liveFlags); lock.unlock()
+        var ref: EventHandlerRef?
+        let status = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, eventRef, userData -> OSStatus in
+                guard let eventRef, let userData else { return OSStatus(eventNotHandledErr) }
+                var hotKeyID = EventHotKeyID()
+                let paramStatus = GetEventParameter(
+                    eventRef,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard paramStatus == noErr,
+                      hotKeyID.signature == HotkeyMonitor.hotKeySignature,
+                      let slot = HotKeySlotID(rawValue: hotKeyID.id) else {
+                    return OSStatus(eventNotHandledErr)
                 }
-            } else {
-                if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-                if tap == nil || !CGEvent.tapIsEnabled(tap: tap!) { rebuild() }
-                else { forgetHeldKeys(); publishAvailability(true) }
+                let kind = GetEventKind(eventRef)
+                let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(userData).takeUnretainedValue()
+                MainActor.assumeIsolated {
+                    if kind == UInt32(kEventHotKeyPressed) {
+                        monitor.handleHotKeyPressed(slot: slot)
+                    } else if kind == UInt32(kEventHotKeyReleased) {
+                        monitor.handleHotKeyReleased(slot: slot)
+                    }
+                }
+                return noErr
+            },
+            eventTypes.count,
+            &eventTypes,
+            context,
+            &ref
+        )
+        if status == noErr {
+            carbonHandler = ref
+        }
+    }
+
+    private func desiredHotKeys() -> [HotKeySlotID: HotKeySlotSpec] {
+        HotKeyPlanner.desiredSlots(
+            started: started,
+            active: active,
+            suspendedForRecorder: suspendedForRecorder,
+            handlerInstalled: carbonHandler != nil,
+            primary: engine.primary,
+            secondaryOptionSpace: engine.secondaryOptionSpace,
+            canCancel: canCancel
+        )
+    }
+
+    private func syncHotKeys() {
+        let desired = desiredHotKeys()
+        for (slot, existing) in hotKeys where desired[slot] != existing.spec {
+            UnregisterEventHotKey(existing.ref)
+            hotKeys.removeValue(forKey: slot)
+        }
+        for (slot, spec) in desired where hotKeys[slot]?.spec != spec {
+            var ref: EventHotKeyRef?
+            let hkID = EventHotKeyID(signature: Self.hotKeySignature, id: slot.rawValue)
+            let status = RegisterEventHotKey(
+                UInt32(spec.keyCode),
+                Self.carbonModifiers(for: spec.modifiers),
+                hkID,
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
+            if status == noErr, let ref {
+                hotKeys[slot] = RegisteredHotKey(spec: spec, ref: ref)
             }
         }
-        CFRunLoopAddTimer(current, timer, .commonModes)
-        CFRunLoopRun()
-        CFRunLoopTimerInvalidate(timer)
-        if let tap { CFMachPortInvalidate(tap) }
-        if let source { CFRunLoopRemoveSource(current, source, .commonModes) }
-        lock.lock(); loop = nil; lock.unlock()
     }
 
-    private func receive(type: CGEventType, event: CGEvent) -> Bool {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            forgetHeldKeys()
-            return false
+    private func unregisterAllHotKeys() {
+        for (_, existing) in hotKeys {
+            UnregisterEventHotKey(existing.ref)
         }
+        hotKeys.removeAll()
+        pressedHotKeys.removeAll()
+    }
 
-        let kind: KeyEventKind
-        switch type {
-        case .flagsChanged:
-            kind = .flagsChanged
-        case .keyDown:
-            kind = .keyDown(isAutorepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
-        case .keyUp:
-            kind = .keyUp
-        default:
-            return false
-        }
-
-        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        let modifiers = Self.convertFlags(event.flags)
+    private func handleHotKeyPressed(slot: HotKeySlotID) {
+        guard started, !suspendedForRecorder, let entry = hotKeys[slot] else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        let spec = entry.spec
+        if slot != .escape {
+            pressedHotKeys[slot] = spec
+        }
+        let decision = engine.receive(
+            kind: .keyDown(isAutorepeat: false),
+            keyCode: spec.keyCode,
+            modifiers: spec.modifiers,
+            time: now,
+            enabled: active,
+            isRecording: isRecording,
+            canCancel: canCancel
+        )
+        if !engine.isTrackingSoloModifier {
+            soloDownStartTime = nil
+        }
+        updateReconcileTimer()
+        dispatch(decision.action)
+    }
 
-        lock.lock()
-        let suspended = suspendedForRecorder
-        let enabled = active && !suspended
-        let recording = isRecording
-        let cancellable = canCancel
-        let decision = suspended
-            ? ShortcutDecision.pass
-            : engine.receive(
-                kind: kind,
-                keyCode: keyCode,
-                modifiers: modifiers,
-                time: now,
-                enabled: enabled,
-                isRecording: recording,
-                canCancel: cancellable
-            )
-        lock.unlock()
+    private func handleHotKeyReleased(slot: HotKeySlotID) {
+        guard slot != .escape else { return }
+        guard let spec = pressedHotKeys.removeValue(forKey: slot) ?? hotKeys[slot]?.spec else { return }
+        guard started, !suspendedForRecorder else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let decision = engine.receive(
+            kind: .keyUp,
+            keyCode: spec.keyCode,
+            modifiers: spec.modifiers,
+            time: now,
+            enabled: active,
+            isRecording: isRecording,
+            canCancel: canCancel
+        )
+        updateReconcileTimer()
+        dispatch(decision.action)
+    }
 
-        switch decision.action {
+    private func handleFlagsChanged(_ event: NSEvent) {
+        guard started, !suspendedForRecorder else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let modifiers = Self.convertNSEventFlags(event.modifierFlags)
+        let wasTrackingSolo = engine.isTrackingSoloModifier
+
+        if wasTrackingSolo, let start = soloDownStartTime {
+            let elapsed = max(0, now - start)
+            let sinceKeyDown = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+            if ShortcutEngine.didKeyDownInterfere(sinceLastKeyDown: sinceKeyDown, holdElapsed: elapsed) {
+                engine.markSoloModifierDirty()
+            }
+        }
+
+        let decision = engine.receive(
+            kind: .flagsChanged,
+            keyCode: event.keyCode,
+            modifiers: modifiers,
+            time: now,
+            enabled: active,
+            isRecording: isRecording,
+            canCancel: canCancel
+        )
+
+        if !wasTrackingSolo && engine.isTrackingSoloModifier {
+            let eventTime = event.timestamp
+            soloDownStartTime = (eventTime > 0 && eventTime <= now) ? eventTime : now
+        } else if !engine.isTrackingSoloModifier {
+            soloDownStartTime = nil
+        }
+
+        updateReconcileTimer()
+        dispatch(decision.action)
+    }
+
+    private func dispatch(_ action: ShortcutAction) {
+        guard started, active, !suspendedForRecorder else { return }
+        switch action {
         case .none:
             break
         case .trigger:
-            DispatchQueue.main.async { [weak self] in self?.onTrigger?() }
+            onTrigger?()
         case .releaseStop:
-            DispatchQueue.main.async { [weak self] in self?.onReleaseStop?() }
+            onReleaseStop?()
         case .cancel:
-            DispatchQueue.main.async { [weak self] in self?.onCancel?() }
+            onCancel?()
         }
-        return decision.consume
     }
 
-    private static func convertFlags(_ flags: CGEventFlags) -> ModifierFlags {
+    private func updateReconcileTimer() {
+        if engine.hasHeldState || !pressedHotKeys.isEmpty {
+            guard reconcileTimer == nil else { return }
+            reconcileTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let liveFlags = Self.convertCGFlags(CGEventSource.flagsState(.combinedSessionState))
+                    self.engine.syncHardwareState(modifiers: liveFlags) { code in
+                        CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code))
+                    }
+                    self.pressedHotKeys = self.pressedHotKeys.filter { _, spec in
+                        CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(spec.keyCode))
+                    }
+                    if !self.engine.isTrackingSoloModifier {
+                        self.soloDownStartTime = nil
+                    }
+                    if !self.engine.hasHeldState && self.pressedHotKeys.isEmpty {
+                        self.stopReconcileTimer()
+                    }
+                }
+            }
+        } else {
+            stopReconcileTimer()
+        }
+    }
+
+    private func stopReconcileTimer() {
+        reconcileTimer?.invalidate()
+        reconcileTimer = nil
+    }
+
+    private func resetHeldState() {
+        engine.resetHeldState()
+        pressedHotKeys.removeAll()
+        soloDownStartTime = nil
+        stopReconcileTimer()
+    }
+
+    private func publishStatus() {
+        let desired = desiredHotKeys()
+        let result = HotKeyPlanner.evaluateAvailability(
+            started: started,
+            active: active,
+            suspendedForRecorder: suspendedForRecorder,
+            handlerInstalled: carbonHandler != nil,
+            hasGlobalFlagsMonitor: globalFlagsMonitor != nil,
+            primary: engine.primary,
+            desired: desired,
+            registered: Set(hotKeys.keys)
+        )
+        let warning: String?
+        if !started || !active || suspendedForRecorder {
+            warning = nil
+        } else if !result.primaryAvailable {
+            warning = L("当前快捷键无法注册，可能与其他应用或系统限制冲突，请更换快捷键。",
+                        "Couldn’t register this shortcut. It may conflict with another app or macOS restriction—choose another shortcut.")
+        } else if result.failedSlots.contains(.secondary) {
+            warning = L("备用快捷键 ⌥ Space 无法注册，可能已被其他应用独占。",
+                        "Couldn’t register ⌥ Space—another app may hold it exclusively.")
+        } else if result.failedSlots.contains(.escape) {
+            warning = L("Esc 取消键无法注册，可能已被其他应用独占。",
+                        "Couldn’t register Esc to cancel—another app may hold it exclusively.")
+        } else {
+            warning = nil
+        }
+        if lastPublishedAvailability != result.primaryAvailable {
+            lastPublishedAvailability = result.primaryAvailable
+            onAvailability?(result.primaryAvailable)
+        }
+        if lastPublishedWarning != warning {
+            lastPublishedWarning = warning
+            onRegistrationWarning?(warning)
+        }
+    }
+
+    private static func carbonModifiers(for flags: ModifierFlags) -> UInt32 {
+        var result: UInt32 = 0
+        if flags.contains(.command) { result |= UInt32(cmdKey) }
+        if flags.contains(.shift) { result |= UInt32(shiftKey) }
+        if flags.contains(.option) { result |= UInt32(optionKey) }
+        if flags.contains(.control) { result |= UInt32(controlKey) }
+        return result
+    }
+
+    private static func convertNSEventFlags(_ flags: NSEvent.ModifierFlags) -> ModifierFlags {
+        var result: ModifierFlags = []
+        if flags.contains(.function) { result.insert(.fn) }
+        if flags.contains(.control) { result.insert(.control) }
+        if flags.contains(.option) { result.insert(.option) }
+        if flags.contains(.command) { result.insert(.command) }
+        if flags.contains(.shift) { result.insert(.shift) }
+        return result
+    }
+
+    private static func convertCGFlags(_ flags: CGEventFlags) -> ModifierFlags {
         var result: ModifierFlags = []
         if flags.contains(.maskSecondaryFn) { result.insert(.fn) }
         if flags.contains(.maskControl) { result.insert(.control) }
@@ -272,16 +477,5 @@ final class HotkeyMonitor {
         if flags.contains(.maskCommand) { result.insert(.command) }
         if flags.contains(.maskShift) { result.insert(.shift) }
         return result
-    }
-
-    /// A disabled tap misses key-up events, so release held shortcut state.
-    private func forgetHeldKeys() {
-        lock.lock()
-        engine.resetHeldState()
-        lock.unlock()
-    }
-
-    private func publishAvailability(_ available: Bool) {
-        DispatchQueue.main.async { [weak self] in self?.onAvailability?(available) }
     }
 }

@@ -12,9 +12,11 @@ import SwiftUI
     let hotkey = HotkeyMonitor()
     let audioDevices = AudioDeviceMonitor()
 
-    @Published var accessibility = AXIsProcessTrusted()
+    @Published var autoPasteTrust: AutoPasteTrust = ClipboardPaster.trustLevel()
+    var accessibility: Bool { autoPasteTrust != .none }
     @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     @Published var hotkeyAvailable = false
+    @Published var hotkeyWarning: String?
     @Published var loginEnabled = SMAppService.mainApp.status == .enabled
     @Published var loginMessage = ""
     @Published var showMenu = UserDefaults.standard.bool(forKey: "showMenu")
@@ -75,6 +77,7 @@ import SwiftUI
         hotkey.onReleaseStop = { [weak self] in self?.capture.releaseStop() }
         hotkey.onCancel = { [weak self] in self?.capture.cancelActive() }
         hotkey.onAvailability = { [weak self] available in self?.hotkeyAvailable = available }
+        hotkey.onRegistrationWarning = { [weak self] warning in self?.hotkeyWarning = warning }
         capture.onEnabledChanged = { [weak self] active in self?.hotkey.setActive(active) }
         capture.onSessionStateChanged = { [weak self] isRec, canCancel in
             self?.hotkey.setSessionState(isRecording: isRec, canCancel: canCancel)
@@ -104,24 +107,24 @@ import SwiftUI
 
     private func refreshPermissionsAndState() {
         // Publish only real changes: every publish makes open settings panes lay out again.
-        let accessibility = AXIsProcessTrusted()
+        let autoPasteTrust = ClipboardPaster.trustLevel()
         let microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         let loginEnabled = SMAppService.mainApp.status == .enabled
-        if self.accessibility != accessibility { self.accessibility = accessibility }
+        if self.autoPasteTrust != autoPasteTrust { self.autoPasteTrust = autoPasteTrust }
         if self.microphone != microphone { self.microphone = microphone }
         if self.loginEnabled != loginEnabled { self.loginEnabled = loginEnabled }
-        if self.capture.enabled && (!self.accessibility || !self.microphone) { self.capture.setEnabled(false) }
+        if self.capture.enabled && !self.microphone { self.capture.setEnabled(false) }
         if self.resumeAfterInstall, !self.runtime.installing, self.runtime.ready {
             self.resumeAfterInstall = false
             UserDefaults.standard.set(true, forKey: "enabled")
         }
         if UserDefaults.standard.bool(forKey: "enabled"), !self.capture.enabled, self.runtime.ready,
-           self.accessibility, self.microphone {
+           self.microphone {
             self.capture.setEnabled(true)
         }
     }
 
-    var needsSetup: Bool { runtime.config == nil || !microphone || !accessibility }
+    var needsSetup: Bool { runtime.config == nil || !microphone }
 
     func requestMicrophone() {
         NSApp.activate(ignoringOtherApps: true)
@@ -133,8 +136,9 @@ import SwiftUI
 
     func requestAccessibility() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        accessibility = AXIsProcessTrustedWithOptions(options)
-        if !accessibility { openPrivacy("Privacy_Accessibility") }
+        _ = AXIsProcessTrustedWithOptions(options)
+        autoPasteTrust = ClipboardPaster.trustLevel()
+        if autoPasteTrust != .allApps { openPrivacy("Privacy_Accessibility") }
     }
 
     func openPrivacy(_ anchor: String) {
@@ -449,7 +453,7 @@ struct GeneralPane: View {
 
     private var enableDetail: String {
         if runtime.config == nil { return L("请先下载下方的语音识别模型。", "Download a speech model below first.") }
-        if !model.microphone || !model.accessibility { return L("请先允许下方列出的权限。", "Allow the permissions below first.") }
+        if !model.microphone { return L("请先允许下方的麦克风权限。", "Allow Microphone access below first.") }
         if capture.enabled && runtime.ready { return runtime.status }
         return capture.enabled || capture.activity == L("听写已关闭", "Dictation is off") ? runtime.status : capture.activity
     }
@@ -485,17 +489,10 @@ struct GeneralPane: View {
                 .disabled(!capture.enabled && model.needsSetup)
             }
 
-            if !model.microphone || !model.accessibility {
+            if !model.microphone {
                 Section(L("需要权限", "Permissions Required")) {
-                    if !model.microphone {
-                        DetailRow(title: L("麦克风", "Microphone"), detail: L("用于录下你说的话。", "Kou records what you say.")) {
-                            Button(L("允许…", "Allow…")) { model.requestMicrophone() }
-                        }
-                    }
-                    if !model.accessibility {
-                        DetailRow(title: L("辅助功能", "Accessibility"), detail: L("用于响应快捷键，并把文字输入到当前 App。", "Kou responds to the shortcut and types text into the current app.")) {
-                            Button(L("打开系统设置…", "Open System Settings…")) { model.requestAccessibility() }
-                        }
+                    DetailRow(title: L("麦克风", "Microphone"), detail: L("用于录下你说的话。", "Kou records what you say.")) {
+                        Button(L("允许…", "Allow…")) { model.requestMicrophone() }
                     }
                 }
             }
@@ -525,6 +522,12 @@ struct GeneralPane: View {
                     DetailRow(title: L("自定义按键", "Custom Key"), detail: L("点击后按下组合键或功能键（如 ⌃⇧Space、F5）。", "Click and press a key combo or function key.")) {
                         CustomShortcutRecorder(model: model)
                     }
+                }
+
+                if let warning = model.hotkeyWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
                 }
 
                 if model.shortcutPrefs.primary != .optionSpace {
@@ -569,6 +572,25 @@ struct GeneralPane: View {
                 Toggle(isOn: $model.soundFeedback) {
                     Text(L("起止提示音", "Sound Feedback"))
                     Text(L("开始录音、粘贴完成或取消时播放轻柔提示音。", "Play subtle chimes when starting, pasting, or canceling."))
+                }
+
+                switch model.autoPasteTrust {
+                case .allApps:
+                    DetailRow(title: L("自动粘贴", "Auto-Paste"),
+                              detail: L("已开启（所有 App），粘贴后自动恢复原剪贴板。", "Enabled for all apps. Your clipboard is restored after pasting.")) {
+                        Text(L("已开启", "On"))
+                            .foregroundStyle(.secondary)
+                    }
+                case .selectedApps:
+                    DetailRow(title: L("自动粘贴", "Auto-Paste"),
+                              detail: L("仅对已选 App 自动粘贴；其余自动拷贝，按 ⌘V 粘贴。", "Auto-pastes into selected apps; copies for ⌘V elsewhere.")) {
+                        Button(L("管理…", "Manage…")) { model.openPrivacy("Privacy_Accessibility") }
+                    }
+                case .none:
+                    DetailRow(title: L("自动粘贴", "Auto-Paste"),
+                              detail: L("未授权：转写结果将自动拷贝，按 ⌘V 粘贴。授权后可自动输入。", "Not granted: dictations copy to your clipboard for ⌘V. Grant access to paste automatically.")) {
+                        Button(L("打开系统设置…", "Open System Settings…")) { model.requestAccessibility() }
+                    }
                 }
             }
 
@@ -1086,7 +1108,7 @@ struct OnboardingView: View {
 
     private var option: ModelOption { ModelOption(rawValue: model.profile) ?? .large }
     private var modelDone: Bool { runtime.config != nil }
-    private var allDone: Bool { modelDone && model.microphone && model.accessibility }
+    private var requiredDone: Bool { modelDone && model.microphone }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1139,12 +1161,12 @@ struct OnboardingView: View {
                     step(2, done: model.microphone, title: L("允许使用麦克风", "Allow Microphone Access"), detail: L("用于录下你说的话。", "Kou records what you say.")) {
                         Button(L("允许…", "Allow…")) { model.requestMicrophone() }
                     }
-                    step(3, done: model.accessibility, title: L("允许辅助功能", "Allow Accessibility Access"),
-                         detail: L("用于响应快捷键，并把文字输入到当前 App。在列表中打开 Kou 即可。", "Kou responds to the shortcut and types text into the current app. Turn on Kou in the list.")) {
+                    step(3, done: model.accessibility, title: L("自动粘贴（可选）", "Auto-Paste (Optional)"),
+                         detail: L("授权后文字会自动输入到当前 App；不授权也可以听写，结果会自动拷贝到剪贴板。", "Allow access to paste text into the current app automatically. Without it, Kou copies text to your clipboard.")) {
                         Button(L("打开系统设置…", "Open System Settings…")) { model.requestAccessibility() }
                     }
                 }
-                if allDone {
+                if requiredDone {
                     Section {
                         HStack(spacing: 10) {
                             Image(systemName: "waveform")
@@ -1169,21 +1191,21 @@ struct OnboardingView: View {
                 let start = Button(L("开始使用", "Get Started")) { finish() }
                     .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!allDone)
+                    .disabled(!requiredDone)
                 if #available(macOS 26, *) { start.buttonStyle(.glassProminent) } else { start }
             }
             .padding(.horizontal, 20).padding(.bottom, 18)
         }
-        .frame(width: 560, height: allDone ? 555 : 495)
-        .animation(.smooth, value: allDone)
+        .frame(width: 560, height: requiredDone ? 555 : 495)
+        .animation(.smooth, value: requiredDone)
         .disabled(model.terminating)
-        .onChange(of: allDone) { _, ready in
+        .onChange(of: requiredDone) { _, ready in
             if ready && runtime.ready && !capture.enabled {
                 capture.setEnabled(true)
             }
         }
         .onChange(of: runtime.ready) { _, ready in
-            if ready && allDone && !capture.enabled {
+            if ready && requiredDone && !capture.enabled {
                 capture.setEnabled(true)
             }
         }

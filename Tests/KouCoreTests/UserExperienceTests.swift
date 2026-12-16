@@ -247,6 +247,23 @@ final class UserExperienceTests: XCTestCase {
         }
     }
 
+    func testSoloInterferenceOnlyCancelsTheTrackedTap() {
+        for (binding, key, flag) in soloModifiers {
+            var engine = ShortcutEngine(primary: binding)
+            XCTAssertFalse(engine.isTrackingSoloModifier)
+            engine.markSoloModifierDirty()
+            XCTAssertFalse(engine.isTrackingSoloModifier)
+            for (index, dirty) in [false, true, false].enumerated() {
+                let start = Double(index)
+                assertEvent(.pass, &engine, .flagsChanged, key: key, modifiers: flag, at: start)
+                XCTAssertTrue(engine.isTrackingSoloModifier)
+                if dirty { engine.markSoloModifierDirty() }
+                assertEvent(dirty ? .pass : trigger, &engine, .flagsChanged, key: key, at: start + 0.1)
+                XCTAssertFalse(engine.isTrackingSoloModifier)
+            }
+        }
+    }
+
     func testSoloRightModifiersRejectTypingEvenAfterTheOtherKeyIsReleased() {
         for (binding, key, flag) in soloModifiers {
             for mode in TriggerMode.allCases {
@@ -469,7 +486,9 @@ final class UserExperienceTests: XCTestCase {
         for (binding, key, flag) in soloModifiers {
             var engine = ShortcutEngine(primary: binding)
             assertEvent(.pass, &engine, .flagsChanged, key: key, modifiers: flag, at: 0)
+            XCTAssertTrue(engine.isTrackingSoloModifier)
             engine.resetHeldState()
+            XCTAssertFalse(engine.isTrackingSoloModifier)
             XCTAssertFalse(engine.hasHeldState)
             assertEvent(.pass, &engine, .flagsChanged, key: key, at: 0.1)
         }
@@ -490,8 +509,10 @@ final class UserExperienceTests: XCTestCase {
             var engine = ShortcutEngine(primary: binding)
             assertEvent(.pass, &engine, .flagsChanged, key: key, modifiers: flag, at: 0)
             engine.syncModifierState(flag)
+            XCTAssertTrue(engine.isTrackingSoloModifier)
             XCTAssertTrue(engine.hasHeldState)
             engine.syncModifierState([])
+            XCTAssertFalse(engine.isTrackingSoloModifier)
             XCTAssertFalse(engine.hasHeldState)
             assertEvent(.pass, &engine, .flagsChanged, key: key, at: 0.1)
             assertEvent(.pass, &engine, .flagsChanged, key: key, modifiers: flag, at: 1)
@@ -536,6 +557,139 @@ final class UserExperienceTests: XCTestCase {
             assertEvent(consumedTrigger, &engine, down, key: 37, modifiers: required, at: 1)
             assertEvent(consumedStop, &engine, .keyUp, key: 37, modifiers: required, at: 1.1, recording: true)
         }
+    }
+
+    func testHardwareSyncRetiresMissedKeyUpsOnlyAfterPhysicalRelease() {
+        let shortcuts: [(ShortcutBinding, UInt16, ModifierFlags)] = [
+            (.optionSpace, 49, .option), (.custom(keyCode: 37, modifiers: .shift), 37, .shift),
+        ]
+        for (binding, key, flags) in shortcuts {
+            for remaining in [flags, []] {
+                var engine = ShortcutEngine(primary: binding, mode: .hold)
+                assertEvent(consumedTrigger, &engine, down, key: key, modifiers: flags, at: 0)
+                engine.syncHardwareState(modifiers: remaining) { $0 == key }
+                XCTAssertTrue(engine.hasHeldState)
+
+                // A delivered key-up must still be consumed even if the modifier was lifted first.
+                var delivered = engine
+                assertEvent(remaining.isEmpty ? consumed : consumedStop, &delivered, .keyUp,
+                            key: key, modifiers: remaining, at: 1, recording: true)
+                XCTAssertFalse(delivered.hasHeldState)
+
+                engine.syncHardwareState(modifiers: remaining) { _ in false }
+                XCTAssertFalse(engine.hasHeldState, "A missed key-up must let the reconcile timer stop")
+                assertEvent(.pass, &engine, .keyUp, key: key, modifiers: remaining, at: 2, recording: true)
+            }
+        }
+    }
+
+    func testKeyDownInterferenceRequiresAFiniteAgeInsideTheHold() {
+        let elapsed = 0.5
+        for age in [0, 0.25, elapsed.nextDown] {
+            XCTAssertTrue(ShortcutEngine.didKeyDownInterfere(sinceLastKeyDown: age, holdElapsed: elapsed))
+        }
+        for age in [elapsed, elapsed.nextUp, -0.1, .nan, .infinity, -.infinity] {
+            XCTAssertFalse(ShortcutEngine.didKeyDownInterfere(sinceLastKeyDown: age, holdElapsed: elapsed))
+        }
+        for invalid in [0.0, -0.1, Double.nan, .infinity, -.infinity] {
+            XCTAssertFalse(ShortcutEngine.didKeyDownInterfere(sinceLastKeyDown: 0, holdElapsed: invalid))
+        }
+    }
+
+    // MARK: - Hotkey registration
+
+    func testHotKeyPlannerRequiresAnActiveMonitorAndHandler() {
+        let states = [
+            (started: false, active: true, suspended: false, handler: true, available: false),
+            (true, false, false, true, true),
+            (true, true, true, true, true),
+            (true, true, false, false, false),
+        ]
+        for (started, active, suspended, handler, available) in states {
+            for primary in [ShortcutBinding.optionSpace, .custom(keyCode: 37, modifiers: .command)] {
+                let desired = HotKeyPlanner.desiredSlots(
+                    started: started, active: active, suspendedForRecorder: suspended, handlerInstalled: handler,
+                    primary: primary, secondaryOptionSpace: true, canCancel: true
+                )
+                XCTAssertTrue(desired.isEmpty)
+                // A stale registration cannot compensate for a missing handler.
+                for registered in [Set<HotKeySlotID>(), [.primary]] {
+                    let result = HotKeyPlanner.evaluateAvailability(
+                        started: started, active: active, suspendedForRecorder: suspended, handlerInstalled: handler,
+                        hasGlobalFlagsMonitor: true, primary: primary, desired: desired, registered: registered
+                    )
+                    XCTAssertEqual(result.primaryAvailable, available)
+                    XCTAssertTrue(result.failedSlots.isEmpty)
+                }
+            }
+        }
+    }
+
+    func testHotKeySlotsRespectBindingAndCancellation() {
+        let space = HotKeySlotSpec(keyCode: 49, modifiers: .option)
+        let escape = HotKeySlotSpec(keyCode: 53, modifiers: [])
+        func slots(_ primary: ShortcutBinding, secondary: Bool, cancel: Bool) -> [HotKeySlotID: HotKeySlotSpec] {
+            HotKeyPlanner.desiredSlots(
+                started: true, active: true, suspendedForRecorder: false, handlerInstalled: true,
+                primary: primary, secondaryOptionSpace: secondary, canCancel: cancel
+            )
+        }
+        XCTAssertEqual(slots(.optionSpace, secondary: true, cancel: true), [.primary: space, .escape: escape])
+        XCTAssertEqual(slots(.optionSpace, secondary: false, cancel: false), [.primary: space])
+        let custom = ShortcutBinding.custom(keyCode: 37, modifiers: [.fn, .shift, .command])
+        XCTAssertEqual(slots(custom, secondary: true, cancel: true), [
+            .primary: HotKeySlotSpec(keyCode: 37, modifiers: [.shift, .command]),
+            .secondary: space, .escape: escape,
+        ])
+        for primary in [ShortcutBinding.fnControl, .rightOption, .rightCommand] {
+            XCTAssertEqual(slots(primary, secondary: false, cancel: false), [:])
+            let desired = slots(primary, secondary: true, cancel: false)
+            XCTAssertEqual(desired, [.secondary: space])
+            for monitored in [true, false] {
+                let result = HotKeyPlanner.evaluateAvailability(
+                    started: true, active: true, suspendedForRecorder: false, handlerInstalled: true,
+                    hasGlobalFlagsMonitor: monitored, primary: primary, desired: desired, registered: []
+                )
+                XCTAssertEqual(result.primaryAvailable, monitored)
+                XCTAssertEqual(result.failedSlots, [.secondary])
+            }
+        }
+    }
+
+    func testHotKeyAvailabilityReportsEachMissingRegistration() {
+        for primary in [ShortcutBinding.optionSpace, .custom(keyCode: 37, modifiers: .command)] {
+            let desired = HotKeyPlanner.desiredSlots(
+                started: true, active: true, suspendedForRecorder: false, handlerInstalled: true,
+                primary: primary, secondaryOptionSpace: true, canCancel: true
+            )
+            let all = Set(desired.keys)
+            for failed in [Set<HotKeySlotID>(), all] + all.map({ Set([$0]) }) {
+                let result = HotKeyPlanner.evaluateAvailability(
+                    started: true, active: true, suspendedForRecorder: false, handlerInstalled: true,
+                    hasGlobalFlagsMonitor: false, primary: primary, desired: desired, registered: all.subtracting(failed)
+                )
+                XCTAssertEqual(result.primaryAvailable, !failed.contains(.primary))
+                XCTAssertEqual(result.failedSlots, failed)
+            }
+        }
+    }
+
+    func testFocusedWindowCenterUsesFirstVisibleNormalWindowInCocoaCoordinates() throws {
+        func window(pid: Int32 = 42, layer: Int = 0, alpha: Double = 1,
+                    width: Double = 800, height: Double = 600) -> WindowBoundsEntry {
+            WindowBoundsEntry(ownerPID: pid, layer: layer, alpha: alpha, x: 0, y: 0, width: width, height: height)
+        }
+        let ignored = [
+            window(pid: 7), window(layer: 1), window(layer: -1), window(alpha: 0), window(alpha: -1),
+            window(width: 1), window(height: 1), window(width: 0.5), window(height: 0.5),
+        ]
+        XCTAssertNil(ActiveWindowLocator.focusedWindowCenter(targetPID: 42, primaryHeight: 900, windows: ignored))
+        let front = WindowBoundsEntry(ownerPID: 42, layer: 0, alpha: 0.5, x: -300, y: 70, width: 201, height: 101)
+        let center = try XCTUnwrap(ActiveWindowLocator.focusedWindowCenter(
+            targetPID: 42, primaryHeight: 900, windows: ignored + [front, window()]
+        ))
+        XCTAssertEqual(center.x, -199.5)
+        XCTAssertEqual(center.y, 779.5)
     }
 
     // MARK: - Terms

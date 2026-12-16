@@ -104,8 +104,8 @@ private final class RecorderSlot {
     func setEnabled(_ value: Bool) {
         if value {
             guard lifecycle != .quitting else { return }
-            guard AXIsProcessTrusted(), AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-                activity = L("需要麦克风和辅助功能权限", "Microphone and Accessibility access required"); return
+            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+                activity = L("需要麦克风权限", "Microphone access required"); return
             }
             guard runtime.ready else { activity = L("模型尚未就绪", "Model is not ready"); return }
             enabled = true; activity = L("按下快捷键开始听写", "Press your shortcut to dictate")
@@ -304,7 +304,8 @@ private final class RecorderSlot {
                 }
                 self.recordTranscript(text)
                 self.lastTranscript = text
-                self.paster.paste(text, targetPID: target?.processIdentifier ?? 0, valid: { [weak self] in
+                self.paster.paste(text, targetPID: target?.processIdentifier ?? 0,
+                                  targetBundleID: target?.bundleIdentifier ?? "", valid: { [weak self] in
                     target?.isTerminated == false && self?.pasteGeneration == pasteToken
                         && self?.enabled == true && self?.suspended == false
                 }) { [weak self] _, message in

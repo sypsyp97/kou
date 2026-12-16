@@ -1,5 +1,13 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
+import Darwin
+
+enum AutoPasteTrust: Equatable {
+    case allApps
+    case selectedApps
+    case none
+}
 
 @MainActor final class ClipboardPaster {
     private struct Snapshot {
@@ -7,21 +15,91 @@ import CoreGraphics
         let changeCount: Int
         let marker: Data?
     }
+
+    private static let targetBundleOptionKey: CFString? = loadCFStringSymbol("kAXTrustedCheckOptionTargetBundleIdentifier")
+    private static let targetAllAppsValue: CFString? = loadCFStringSymbol("kAXTrustedCheckTargetAllApplications")
+
+    private static func loadCFStringSymbol(_ name: String) -> CFString? {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else { return nil }
+        return symbol.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee?.takeUnretainedValue()
+    }
+
+    /// Reports the current auto-paste authorization scope, distinguishing global vs per-app trust on macOS 27.3+.
+    static func trustLevel() -> AutoPasteTrust {
+        resolveTrustLevel(
+            isTrusted: { AXIsProcessTrusted() },
+            isTrustedWithOptions: { AXIsProcessTrustedWithOptions($0) },
+            targetBundleKey: targetBundleOptionKey,
+            allAppsValue: targetAllAppsValue
+        )
+    }
+
+    static func resolveTrustLevel(
+        isTrusted: () -> Bool,
+        isTrustedWithOptions: (CFDictionary) -> Bool,
+        targetBundleKey: CFString?,
+        allAppsValue: CFString?
+    ) -> AutoPasteTrust {
+        guard isTrusted() else { return .none }
+        if let key = targetBundleKey, let allApps = allAppsValue {
+            let options = [key as String: allApps] as CFDictionary
+            return isTrustedWithOptions(options) ? .allApps : .selectedApps
+        }
+        return .allApps
+    }
+
+    /// Checks whether Kou is trusted to post paste events to `bundleID`.
+    /// Passing `nil` checks general trust; passing an empty string checks all-apps trust on macOS 27.3+.
+    static func isTrustedForTarget(bundleID: String?) -> Bool {
+        resolveTargetTrust(
+            bundleID: bundleID,
+            isTrusted: { AXIsProcessTrusted() },
+            isTrustedWithOptions: { AXIsProcessTrustedWithOptions($0) },
+            targetBundleKey: targetBundleOptionKey,
+            allAppsValue: targetAllAppsValue
+        )
+    }
+
+    static func resolveTargetTrust(
+        bundleID: String?,
+        isTrusted: () -> Bool,
+        isTrustedWithOptions: (CFDictionary) -> Bool,
+        targetBundleKey: CFString?,
+        allAppsValue: CFString?
+    ) -> Bool {
+        guard isTrusted() else { return false }
+        guard let bundleID else { return true }
+        guard let key = targetBundleKey else { return true }
+        if bundleID.isEmpty {
+            guard let allApps = allAppsValue else { return true }
+            return isTrustedWithOptions([key as String: allApps] as CFDictionary)
+        }
+        return isTrustedWithOptions([key as String: bundleID as CFString] as CFDictionary)
+    }
+
     private let board: NSPasteboard
+    private let trustCheck: (String?) -> Bool
     private let markerType = NSPasteboard.PasteboardType("io.github.sypsyp97.Kou.paste-token")
     private var saved: Snapshot?
     private var generation = 0
     private var pendingKeyUp: (event: CGEvent, target: NSRunningApplication)?
 
-    init(board: NSPasteboard = .general) { self.board = board }
+    init(board: NSPasteboard = .general, trustCheck: ((String?) -> Bool)? = nil) {
+        self.board = board
+        self.trustCheck = trustCheck ?? ClipboardPaster.isTrustedForTarget
+    }
 
-    func paste(_ text: String, targetPID: pid_t, valid: @escaping () -> Bool,
+    func paste(_ text: String, targetPID: pid_t, targetBundleID: String? = nil, valid: @escaping () -> Bool,
                completion: @escaping (Bool, String) -> Void) {
         cancel()
         let token = generation
         guard let target = NSRunningApplication(processIdentifier: targetPID), !target.isTerminated,
-              valid(), AXIsProcessTrusted(), NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
+              valid(), NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
             completion(false, L("焦点已变化，转写已保留", "Focus changed. Text kept.")); return
+        }
+        if !trustCheck(targetBundleID) {
+            copyWithoutPasting(text, completion: completion)
+            return
         }
         let board = self.board
         if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
@@ -68,7 +146,7 @@ import CoreGraphics
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self, self.generation == token else { return }
-            guard valid(), AXIsProcessTrusted(), !target.isTerminated, self.owns(snapshot),
+            guard valid(), self.trustCheck(targetBundleID), !target.isTerminated, self.owns(snapshot),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
                 self.restore()
                 completion(false, L("粘贴已取消，转写已保留", "Paste canceled. Text kept.")); return
@@ -93,6 +171,28 @@ import CoreGraphics
                 self.restore()
             }
         }
+    }
+
+    private func copyWithoutPasting(_ text: String, completion: @escaping (Bool, String) -> Void) {
+        let board = self.board
+        if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
+            completion(false, L("剪贴板访问被拒绝，转写已保留", "Clipboard access denied. Text kept.")); return
+        }
+        let item = NSPasteboardItem()
+        guard item.setString(text, forType: .string) else {
+            completion(false, L("无法准备剪贴板，转写已保留", "Couldn’t prepare the clipboard. Text kept.")); return
+        }
+        let mine = board.clearContents()
+        guard board.changeCount == mine else {
+            completion(false, L("剪贴板被占用，转写已保留", "Clipboard is busy. Text kept.")); return
+        }
+        guard board.writeObjects([item]) else {
+            completion(false, L("剪贴板写入失败，转写已保留", "Couldn’t write to the clipboard. Text kept.")); return
+        }
+        guard board.changeCount == mine else {
+            completion(false, L("剪贴板被占用，转写已保留", "Clipboard is busy. Text kept.")); return
+        }
+        completion(false, L("已拷贝，按 ⌘V 粘贴", "Copied. Press ⌘V to paste"))
     }
 
     func restore() {

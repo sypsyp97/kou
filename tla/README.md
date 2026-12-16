@@ -17,7 +17,7 @@ Expected counterexamples are test results, not passing application behavior.
 
 | Model | Source correspondence | Checked properties |
 | --- | --- | --- |
-| `Hotkey` | `KouCore/Session.swift`: `HotkeyGate.update`, `resetChord`; `HotkeyMonitor.receive` | A trigger needs a rising chord edge and at least 0.4 s since the previous trigger. |
+| `Hotkey` | `KouCore/Session.swift`: `HotkeyGate.update`, `resetChord`; `HotkeyMonitor.handleFlagsChanged` | A trigger needs a rising chord edge and at least 0.4 s since the previous trigger. |
 | `Capture` | `CaptureSession`; `CaptureController.startRecording`, recorder/transcription completions, `waitForRecovery`, `cancelAll`, `sleep`, `shutdown` | Generations do not repeat. Old callbacks cannot start work or complete another session. A failed managed transcription retries at most once. Sleep and quit block new recording. |
 | `Clipboard` | `ClipboardPaster.paste`, `owns`, `restore`, `cancel`; `CaptureController.pasteGeneration` | A successful ownership check cannot adopt an external ownership generation. Event and restore checks validate their inputs. Events address the captured target PID. Separate configurations test strict effect-time guarantees and find residual races. |
 | `Shutdown` | `AppDelegate.applicationShouldTerminate`; `ManagedTask.activeCount`; `RuntimeManager.shutdown`; `Support/kou-run.c` | No launch after quit. Reply occurs once, after descendants stop and private audio is swept. |
@@ -45,7 +45,7 @@ Recorder, transcription, and recovery mutations use two generations. Mutation se
 Their state counts can vary with worker scheduling. Normal checks complete in under two seconds per configuration on the development machine.
 
 The models assume serialized application actions and unique UUIDs. Callback delivery is unordered and can occur after cancellation.
-`Hotkey` abstracts raw modifier flags into a valid chord and assumes a monotonic clock. A tap reset rearms its logical edge.
+`Hotkey` abstracts raw modifier flags into a valid chord and assumes a monotonic clock. A held-state reset rearms its logical edge.
 They abstract short recordings, transcript content, model inference, permissions, and timers into protocol events.
 The retry limit applies to one transcription, not the daemon's ongoing health recovery.
 No fairness or liveness property is checked; a child, daemon, or callback can remain pending forever.

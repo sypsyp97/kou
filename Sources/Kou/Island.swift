@@ -1,5 +1,5 @@
 import AppKit
-import ApplicationServices
+import KouCore
 import SwiftUI
 
 @MainActor final class IslandModel: ObservableObject {
@@ -258,7 +258,7 @@ final class IslandPanel: NSPanel {
     }
 
     /// Resolves the display where the user is currently working:
-    /// focused window's screen (via Accessibility) -> mouse pointer screen -> main -> first.
+    /// frontmost app's active window screen -> mouse pointer screen -> main -> first.
     private static func activeScreen() -> NSScreen? {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return nil }
@@ -275,27 +275,38 @@ final class IslandPanel: NSPanel {
         return NSScreen.main ?? screens[0]
     }
 
-    /// Returns the center of the frontmost app's focused window in Cocoa global screen coordinates.
+    /// Returns the center of the frontmost app's frontmost on-screen window in Cocoa global screen coordinates.
     private static func focusedWindowCenter(primaryHeight: CGFloat) -> NSPoint? {
-        guard AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
-        let appElement = AXUIElementCreateApplication(pid)
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-              let windowRef = focusedRef else { return nil }
-        let windowElement = windowRef as! AXUIElement
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(windowElement, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(windowElement, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posVal = posRef, let sizeVal = sizeRef else { return nil }
-        var cgPos = CGPoint.zero
-        var cgSize = CGSize.zero
-        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &cgPos),
-              AXValueGetValue(sizeVal as! AXValue, .cgSize, &cgSize),
-              cgSize.width > 0, cgSize.height > 0 else { return nil }
-        let centerX = cgPos.x + cgSize.width / 2
-        let centerY = primaryHeight - (cgPos.y + cgSize.height / 2)
-        return NSPoint(x: centerX, y: centerY)
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let entries: [WindowBoundsEntry] = list.compactMap { info in
+            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+                return nil
+            }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            return WindowBoundsEntry(
+                ownerPID: ownerPID,
+                layer: layer,
+                alpha: alpha,
+                x: Double(rect.origin.x),
+                y: Double(rect.origin.y),
+                width: Double(rect.size.width),
+                height: Double(rect.size.height)
+            )
+        }
+        guard let center = ActiveWindowLocator.focusedWindowCenter(
+            targetPID: pid,
+            primaryHeight: Double(primaryHeight),
+            windows: entries
+        ) else {
+            return nil
+        }
+        return NSPoint(x: center.x, y: center.y)
     }
 
     private func geometry(for screen: NSScreen) -> (notchWidth: CGFloat, notchHeight: CGFloat, rect: NSRect) {

@@ -134,6 +134,18 @@ public struct ShortcutEngine: Sendable {
         fnControlGate.chordDown || heldSource != nil || soloDownKeyCode != nil || !consumedKeyDowns.isEmpty
     }
 
+    /// True when a standalone right-modifier key press is currently being tracked.
+    public var isTrackingSoloModifier: Bool {
+        soloDownKeyCode != nil
+    }
+
+    /// Marks an in-progress standalone right-modifier press as dirty so releasing it will not trigger dictation.
+    public mutating func markSoloModifierDirty() {
+        if soloDownKeyCode != nil {
+            soloDirty = true
+        }
+    }
+
     /// Reset transient key-down state (e.g. when the event tap was disabled or rebuilt).
     public mutating func resetHeldState() {
         fnControlGate.resetChord()
@@ -144,6 +156,30 @@ public struct ShortcutEngine: Sendable {
         soloDownKeyCode = nil
         soloDownTime = -Double.infinity
         soloDirty = false
+    }
+
+    /// Reconciles held shortcut state against live hardware modifier and physical key states.
+    public mutating func syncHardwareState(modifiers flags: ModifierFlags, isKeyDown: (UInt16) -> Bool) {
+        syncModifierState(flags)
+        consumedKeyDowns = consumedKeyDowns.filter { isKeyDown($0) }
+        if let source = heldSource {
+            switch source {
+            case .optionSpace where !isKeyDown(ShortcutBinding.spaceKeyCode):
+                heldSource = nil
+                heldStartedRecording = false
+            case .custom(let code) where !isKeyDown(code):
+                heldSource = nil
+                heldStartedRecording = false
+            default:
+                break
+            }
+        }
+    }
+
+    /// Returns true if a non-modifier keyDown occurred during a standalone right-modifier hold.
+    public static func didKeyDownInterfere(sinceLastKeyDown: Double, holdElapsed: Double) -> Bool {
+        sinceLastKeyDown.isFinite && sinceLastKeyDown >= 0 && holdElapsed.isFinite && holdElapsed > 0
+            && sinceLastKeyDown < holdElapsed
     }
 
     /// Reconcile held shortcut state against live hardware modifier state.
@@ -729,5 +765,120 @@ public enum ElapsedFormatter {
 
     public static func isNearLimit(_ seconds: Double) -> Bool {
         seconds >= warningSeconds
+    }
+}
+
+/// Pure Carbon hotkey registration plan derived from monitor state and shortcut preferences.
+public struct HotKeySlotSpec: Equatable, Hashable, Sendable {
+    public let keyCode: UInt16
+    public let modifiers: ModifierFlags
+
+    public init(keyCode: UInt16, modifiers: ModifierFlags) {
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+    }
+}
+
+public enum HotKeySlotID: UInt32, CaseIterable, Sendable {
+    case primary = 1
+    case secondary = 2
+    case escape = 3
+}
+
+public enum HotKeyPlanner {
+    public static func desiredSlots(
+        started: Bool,
+        active: Bool,
+        suspendedForRecorder: Bool,
+        handlerInstalled: Bool,
+        primary: ShortcutBinding,
+        secondaryOptionSpace: Bool,
+        canCancel: Bool
+    ) -> [HotKeySlotID: HotKeySlotSpec] {
+        guard started, active, !suspendedForRecorder, handlerInstalled else { return [:] }
+        var desired: [HotKeySlotID: HotKeySlotSpec] = [:]
+        switch primary {
+        case .optionSpace:
+            desired[.primary] = HotKeySlotSpec(keyCode: ShortcutBinding.spaceKeyCode, modifiers: .option)
+        case .custom(let keyCode, let modifiers):
+            desired[.primary] = HotKeySlotSpec(keyCode: keyCode, modifiers: modifiers.subtracting(.fn))
+        case .fnControl, .rightOption, .rightCommand:
+            break
+        }
+        if secondaryOptionSpace && primary != .optionSpace {
+            desired[.secondary] = HotKeySlotSpec(keyCode: ShortcutBinding.spaceKeyCode, modifiers: .option)
+        }
+        if canCancel {
+            desired[.escape] = HotKeySlotSpec(keyCode: ShortcutBinding.escapeKeyCode, modifiers: [])
+        }
+        return desired
+    }
+
+    /// Returns whether the primary shortcut is ready and which Carbon hotkey slots failed registration.
+    public static func evaluateAvailability(
+        started: Bool,
+        active: Bool,
+        suspendedForRecorder: Bool,
+        handlerInstalled: Bool,
+        hasGlobalFlagsMonitor: Bool,
+        primary: ShortcutBinding,
+        desired: [HotKeySlotID: HotKeySlotSpec],
+        registered: Set<HotKeySlotID>
+    ) -> (primaryAvailable: Bool, failedSlots: Set<HotKeySlotID>) {
+        guard started else { return (false, []) }
+        guard active, !suspendedForRecorder else { return (true, []) }
+        let failed = Set(desired.keys).subtracting(registered)
+        let primaryAvailable: Bool
+        switch primary {
+        case .optionSpace, .custom:
+            primaryAvailable = handlerInstalled && registered.contains(.primary)
+        case .fnControl, .rightOption, .rightCommand:
+            primaryAvailable = hasGlobalFlagsMonitor
+        }
+        return (primaryAvailable, failed)
+    }
+}
+
+/// Pure window-list filter for locating the frontmost app's active window without Accessibility APIs.
+public struct WindowBoundsEntry: Equatable, Sendable {
+    public let ownerPID: Int32
+    public let layer: Int
+    public let alpha: Double
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(ownerPID: Int32, layer: Int, alpha: Double, x: Double, y: Double, width: Double, height: Double) {
+        self.ownerPID = ownerPID
+        self.layer = layer
+        self.alpha = alpha
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public enum ActiveWindowLocator {
+    /// Returns the center of the first visible normal window belonging to `targetPID` in Cocoa global coordinates.
+    public static func focusedWindowCenter(
+        targetPID: Int32,
+        primaryHeight: Double,
+        windows: [WindowBoundsEntry]
+    ) -> (x: Double, y: Double)? {
+        for entry in windows {
+            guard entry.ownerPID == targetPID,
+                  entry.layer == 0,
+                  entry.alpha > 0,
+                  entry.width > 1,
+                  entry.height > 1 else {
+                continue
+            }
+            let centerX = entry.x + entry.width / 2.0
+            let centerY = primaryHeight - (entry.y + entry.height / 2.0)
+            return (x: centerX, y: centerY)
+        }
+        return nil
     }
 }

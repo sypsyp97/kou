@@ -54,7 +54,7 @@ xattr -dr com.apple.quarantine /Applications/Kou.app
 1. Open Kou. A setup window opens.
 2. Choose 1.7B or 0.6B and download the speech model (up to 3 GB).
 3. Allow Microphone access.
-4. Allow Accessibility access. Kou uses it to paste.
+4. Optional: allow Accessibility access (or per-app access on macOS 27.3+) to paste automatically. Without it, shortcuts still work and Kou copies text to your clipboard for `⌘V`.
 5. Try a dictation in the setup window, then click Get Started.
 
 After setup, Kou works offline. Macs with M1 default to the 0.6B model. Other Macs default to the 1.7B model. To change the model, open Settings.
@@ -92,6 +92,7 @@ Homebrew links the `kou` command. For a manual install, use `/Applications/Kou.a
 
 ## Privacy
 
+- Shortcuts do not install a persistent `CGEventTap` and require no Input Monitoring or Accessibility access.
 - Kou saves audio only after you press the shortcut.
 - Kou deletes each recording after transcription.
 - Recent dictations stay in RAM only and clear when Kou quits.
